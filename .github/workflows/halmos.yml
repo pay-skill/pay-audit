@@ -1,0 +1,110 @@
+name: Halmos
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Protocol repo ref (branch, tag, or SHA)"
+        required: false
+        default: "main"
+        type: string
+      timeout:
+        description: "Solver timeout per test (seconds)"
+        required: false
+        default: "600"
+        type: string
+      contract:
+        description: "Halmos test contract to run (default: all check_ tests)"
+        required: false
+        default: "PaySymbolicProofs"
+        type: string
+  workflow_call:
+    inputs:
+      ref:
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  halmos:
+    name: Halmos symbolic proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout protocol
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: remit-md/pay-protocol
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@8789b3e21e6c11b2697f5eb56eddae542f746c10 # v1
+        with:
+          version: stable
+
+      - name: Build contracts
+        run: forge build
+
+      - name: Install Halmos
+        run: pip install halmos==0.3.3
+
+      - name: Run Halmos symbolic proofs
+        env:
+          HALMOS_CONTRACT: ${{ inputs.contract }}
+          HALMOS_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          halmos \
+            --match-contract "${HALMOS_CONTRACT:-PaySymbolicProofs}" \
+            --solver-timeout-assertion "${HALMOS_TIMEOUT:-600}" \
+            --solver-timeout-branching "${HALMOS_TIMEOUT:-600}" \
+            --storage-layout generic \
+            --statistics \
+            2>&1 | tee halmos-output.txt
+          # Check for failures -- don't silently swallow them
+          if grep -q "\[FAIL\]" halmos-output.txt; then
+            echo "::error::Halmos proof failure detected"
+            exit 1
+          fi
+          if grep -q "\[TIMEOUT\]" halmos-output.txt; then
+            echo "::warning::Halmos solver timeout on one or more proofs"
+          fi
+
+      - name: Generate summary
+        if: always()
+        run: |
+          echo "## Halmos Symbolic Proof Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          pass=$(grep -c "PASS" halmos-output.txt 2>/dev/null || echo "0")
+          fail=$(grep -c "FAIL" halmos-output.txt 2>/dev/null || echo "0")
+          echo "**Passed:** ${pass} | **Failed:** ${fail}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "### Proof Results" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          grep -E "^.*(PASS|FAIL|check_|Counterexample)" halmos-output.txt >> $GITHUB_STEP_SUMMARY 2>/dev/null || echo "See artifact for full output" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Properties" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| ID | Property | Contract |" >> $GITHUB_STEP_SUMMARY
+          echo "|----|----------|----------|" >> $GITHUB_STEP_SUMMARY
+          echo "| P1 | Fee correctness: fee = floor(amount * bps / 10000), no dust | PayFee |" >> $GITHUB_STEP_SUMMARY
+          echo "| P2 | Direct payment conservation: provider + fee = amount | PayDirect |" >> $GITHUB_STEP_SUMMARY
+          echo "| P3 | Tab locks exact amount: agent loses exactly amount USDC | PayTab |" >> $GITHUB_STEP_SUMMARY
+          echo "| P4 | Activation fee formula: max(MIN_ACT_FEE, amount/100) | PayTab |" >> $GITHUB_STEP_SUMMARY
+          echo "| P5 | No double close: second closeTab always reverts | PayTab |" >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload report
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always()
+        with:
+          name: halmos-report
+          path: halmos-output.txt
+          retention-days: 90

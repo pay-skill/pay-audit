@@ -1,0 +1,175 @@
+name: Mythril
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Protocol repo ref (branch, tag, or SHA)"
+        required: false
+        default: "main"
+        type: string
+      contracts:
+        description: "Comma-separated contract names to analyze (empty = all)"
+        required: false
+        default: ""
+        type: string
+      timeout:
+        description: "Execution timeout per contract (seconds)"
+        required: false
+        default: "300"
+        type: string
+  workflow_call:
+    inputs:
+      ref:
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+# 4 source contracts:
+#   Fund-holding:  PayTab (immutable), PayDirect (immutable)
+#   Proxied:       PayRouter (UUPS), PayFee (UUPS)
+
+jobs:
+  mythril:
+    name: Mythril symbolic analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout protocol
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: remit-md/pay-protocol
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@8789b3e21e6c11b2697f5eb56eddae542f746c10 # v1
+        with:
+          version: stable
+
+      - name: Build contracts
+        run: forge build
+
+      - name: Install Mythril
+        run: pip install mythril==0.24.8
+
+      - name: Generate solc config
+        run: |
+          # Build remappings array for solc standard JSON
+          REMAPPINGS=$(forge remappings | python3 -c "
+          import sys, json
+          lines = [l.strip() for l in sys.stdin if l.strip()]
+          print(json.dumps(lines))
+          ")
+
+          # Write solc config to a real file (process substitution breaks Mythril)
+          cat > solc-config.json <<SOLCEOF
+          {
+            "optimizer": { "enabled": true, "runs": 200 },
+            "evmVersion": "cancun",
+            "remappings": ${REMAPPINGS}
+          }
+          SOLCEOF
+
+          echo "Generated solc-config.json:"
+          cat solc-config.json
+
+      - name: Determine contracts to analyze
+        id: contracts
+        env:
+          INPUT_CONTRACTS: ${{ inputs.contracts }}
+        run: |
+          if [ -n "$INPUT_CONTRACTS" ]; then
+            echo "list=$INPUT_CONTRACTS" >> $GITHUB_OUTPUT
+          else
+            echo "list=PayFee,PayDirect,PayTab,PayRouter" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run Mythril
+        env:
+          CONTRACT_LIST: ${{ steps.contracts.outputs.list }}
+          MYTH_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          mkdir -p mythril-reports
+          analyzed=0
+          errors=0
+
+          IFS=',' read -ra CONTRACTS <<< "$CONTRACT_LIST"
+          for contract in "${CONTRACTS[@]}"; do
+            contract=$(echo "$contract" | xargs)
+            echo "=== Analyzing $contract ==="
+            sol_file=$(find src -name "${contract}.sol" | head -1)
+            if [ -z "$sol_file" ]; then
+              echo "WARNING: ${contract}.sol not found, skipping"
+              continue
+            fi
+            if myth analyze "$sol_file" \
+              --solc-json solc-config.json \
+              --solv 0.8.24 \
+              --execution-timeout "${MYTH_TIMEOUT:-300}" \
+              --max-depth 24 \
+              -o markdown \
+              > "mythril-reports/${contract}.md" 2>&1; then
+              analyzed=$((analyzed + 1))
+            else
+              errors=$((errors + 1))
+            fi
+            echo "--- ${contract} done ---"
+          done
+
+          cat mythril-reports/*.md > mythril-combined.md 2>/dev/null || echo "No reports generated" > mythril-combined.md
+
+          echo ""
+          echo "=== MYTHRIL SUMMARY ==="
+          echo "Analyzed: $analyzed | Errors: $errors"
+
+          # Warn on partial failures
+          if [ "$errors" -gt 0 ] && [ "$analyzed" -gt 0 ]; then
+            echo "::warning::Mythril failed on $errors contract(s) out of $((analyzed + errors))"
+          fi
+
+          # Fail the step if ALL contracts errored
+          if [ "$analyzed" -eq 0 ] && [ "$errors" -gt 0 ]; then
+            echo "::error::Mythril failed on all contracts"
+            exit 1
+          fi
+
+      - name: Generate summary
+        if: always()
+        env:
+          CONTRACT_LIST: ${{ steps.contracts.outputs.list }}
+        run: |
+          echo "## Mythril Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Contract | Findings | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|----------|--------|" >> $GITHUB_STEP_SUMMARY
+          IFS=',' read -ra CONTRACTS <<< "$CONTRACT_LIST"
+          for contract in "${CONTRACTS[@]}"; do
+            contract=$(echo "$contract" | xargs)
+            f="mythril-reports/${contract}.md"
+            if [ -f "$f" ]; then
+              if grep -qi "error\|exception\|traceback" "$f" 2>/dev/null; then
+                echo "| ${contract} | -- | Error (see artifact) |" >> $GITHUB_STEP_SUMMARY
+              else
+                issues=$(grep -c "^##" "$f" 2>/dev/null || echo "0")
+                echo "| ${contract} | ${issues} | Analyzed |" >> $GITHUB_STEP_SUMMARY
+              fi
+            else
+              echo "| ${contract} | -- | Not found |" >> $GITHUB_STEP_SUMMARY
+            fi
+          done
+
+      - name: Upload reports
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always()
+        with:
+          name: mythril-reports
+          path: |
+            mythril-reports/
+            mythril-combined.md
+            solc-config.json
+          retention-days: 90

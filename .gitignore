@@ -1,0 +1,13 @@
+# Audit artifacts (downloaded from CI, not committed)
+slither-report/
+aderyn-report/
+mythril-reports/
+halmos-report/
+mythril-combined.md
+solc-config.json
+
+# Generated reports
+*.docx
+
+# Node
+node_modules/
