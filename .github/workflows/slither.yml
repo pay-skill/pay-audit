@@ -102,11 +102,9 @@ jobs:
             exit 1
           fi
 
-      - name: Upload SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@38697555549f1db7851b81482ff19f1fa5c4fedc # v4
-        if: always() && hashFiles('slither-sarif.json') != ''
-        with:
-          sarif_file: slither-sarif.json
+      # SARIF upload skipped: audit repo checks out pay-protocol code,
+      # so the commit SHA doesn't match this repo. SARIF is still saved
+      # as an artifact for manual review.
 
       - name: Upload reports
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
